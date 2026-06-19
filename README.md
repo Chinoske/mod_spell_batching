@@ -1,364 +1,360 @@
 # mod-spell-batching
 
-Módulo para AzerothCore que implementa **spell batching** al estilo Vanilla WoW (1.12),
-reproduciendo el comportamiento de ventanas de ~400 ms donde todos los efectos de hechizo
-dentro del mismo tick resuelven de forma simultánea.
+AzerothCore module that implements **Vanilla-style spell batching** (WoW 1.12 behavior),
+reproducing the ~400 ms tick window where all spell effects within the same tick resolve
+simultaneously.
 
 ---
 
-## Compatibilidad
+## Compatibility
 
-| Campo | Valor |
+| Field | Value |
 |---|---|
-| **AzerothCore** | 3.0.0 — commit `bf770c9` o superior |
+| **AzerothCore** | 3.0.0 — commit `bf770c9` or later |
 | **WoW Client** | 3.3.5a (Wrath of the Lich King) |
-| **Plataforma** | Windows / Linux |
+| **Platform** | Windows / Linux |
 
-> El módulo fue desarrollado y probado sobre el commit `bf770c9` de AzerothCore.
-> Commits posteriores pueden requerir ajustar los offsets del `core.patch`.
-
----
-
-## ¿Qué es el Spell Batching?
-
-En el servidor original de Vanilla WoW (parche 1.12), los hechizos no se procesaban
-en tiempo real. El servidor acumulaba todos los hechizos lanzados durante una ventana
-de aproximadamente **400 milisegundos** y los resolvía todos al mismo tiempo al final
-de dicha ventana.
-
-Esto producía interacciones PvP imposibles en versiones posteriores del juego:
-
-- **Mutual kill**: dos jugadores se matan simultáneamente — ambos mueren.
-- **Mutual CC**: dos Polymorphs cruzados convierten a ambos jugadores en oveja al
-  mismo tiempo.
-- **Counterspell race**: dos Counterspells simultáneos lockean la escuela de ambos magos.
-- **Ghost charge**: un aura de carga única (Divine Favor, Hot Streak, etc.) puede
-  beneficiar a múltiples hechizos que completan su cast en el mismo tick.
-
-En WotLK estándar, el primer paquete que llega al servidor siempre gana. Este módulo
-restaura el comportamiento de Vanilla.
+> This module was developed and tested against AzerothCore commit `bf770c9`.
+> Later commits may require adjusting the offsets in `core.patch`.
 
 ---
 
-## Arquitectura
+## What is Spell Batching?
 
-El módulo intercepta hechizos en **tres puntos** del ciclo de vida de un spell.
+On the original Vanilla WoW servers (patch 1.12), spells were not processed in real
+time. The server accumulated all spells cast during a window of approximately **400
+milliseconds** and resolved them all simultaneously at the end of that window.
 
-### Punto 1 — Opcode handler (inicio del cast)
+This produced PvP interactions impossible in later versions of the game:
 
-`HandleCastSpellOpcode` → `QueueSpell()` en lugar de `spell->prepare()`
+- **Mutual kill**: two players kill each other simultaneously — both die.
+- **Mutual CC**: two crossed Polymorphs turn both players into sheep at the same time.
+- **Counterspell race**: two simultaneous Counterspells lock the school of both mages.
+- **Ghost charge**: a single-charge aura (Divine Favor, Hot Streak, etc.) can benefit
+  multiple spells that complete their cast within the same tick.
 
-Cuando un jugador presiona un hechizo, en lugar de ejecutarlo inmediatamente, se
-añade a la cola de ese jugador. Al llegar el siguiente tick de batch el manager
-ejecuta un ciclo de dos fases:
+In standard WotLK, the first packet to reach the server always wins. This module
+restores the Vanilla behavior.
+
+---
+
+## Architecture
+
+The module intercepts spells at **three points** in the spell lifecycle.
+
+### Point 1 — Opcode handler (cast start)
+
+`HandleCastSpellOpcode` → `QueueSpell()` instead of `spell->prepare()`
+
+When a player presses a spell, instead of executing it immediately, it is added to
+that player's queue. When the next batch tick arrives, the manager runs a two-phase
+cycle:
 
 ```
 Phase 1 — VALIDATE
-  Para cada spell en cola:
-    CheckCast() contra el estado actual del mundo.
-    Si el objetivo está vivo y en rango → marcar como válido.
+  For each spell in queue:
+    CheckCast() against the current world state.
+    If target is alive and in range → mark as valid.
 
 Phase 2 — EXECUTE
-  Para cada spell validado (en orden de llegada):
+  For each validated spell (in arrival order):
     spell->prepare(skipInitialCheck=true)
-    El skip evita que un heal anterior invalide el siguiente daño.
+    The skip prevents a heal earlier in the batch from invalidating the next damage spell.
 ```
 
-Esto garantiza que todos los hechizos del mismo tick ven el mismo estado del mundo
-en el momento de la validación, no el estado alterado por hechizos anteriores del
-mismo batch.
+This ensures all spells in the same tick see the same world state at validation time,
+not the state altered by earlier spells in the same batch.
 
-### Punto 2 — `Spell::update()` (efectos de spells con cast time)
+### Point 2 — `Spell::update()` (effects of cast-time spells)
 
-Cuando el temporizador de un hechizo con cast time llega a cero, el motor normalmente
-llama `cast()` de forma inmediata. El módulo **difiere** esa llamada hasta el siguiente
-tick de batch:
+When a cast-time spell's timer reaches zero, the engine normally calls `cast()`
+immediately. The module **defers** that call until the next batch tick:
 
 ```
-m_timer == 0 en Spell::update()
+m_timer == 0 in Spell::update()
   → sSpellBatchMgr->ShouldBatchCast() == true
   → sSpellBatchMgr->QueueCast(this, skipCheck)   // defer
-  // cast() se llama en Phase 3 del próximo batch tick
+  // cast() is called in Phase 3 of the next batch tick
 ```
 
-Esto significa para un Frostbolt de 2.5 s:
-- La **barra de cast** empieza inmediatamente (el cliente es fiel).
-- El **daño** aplica en el siguiente tick de batch tras completar el cast.
+This means for a 2.5 s Frostbolt:
+- The **cast bar** starts immediately (the client is accurate).
+- The **damage** applies at the next batch tick boundary after the cast completes.
 
-### Punto 3 — Phase 3 del batch (cast queue)
+### Point 3 — Phase 3 of the batch (cast queue)
 
 ```
 Phase 3 — CAST EFFECTS
-  Para cada spell en el cast queue:
-    spell->cast(true)   // skipCheck=true — atómico, no re-valida condiciones
-                        // que pudieron cambiar dentro del mismo tick
+  For each spell in the cast queue:
+    spell->cast(true)   // skipCheck=true — atomic, does not re-validate conditions
+                        // that may have changed within the same tick
 ```
 
-`skipCheck=true` es crítico para el mutual kill y el mutual Polymorph: si el
-primer spell del tick mata o CC al objetivo del segundo spell, el segundo igual
-aplica porque sus efectos son parte del mismo tick atómico.
+`skipCheck=true` is critical for mutual kills and mutual Polymorph: if the first
+spell in the tick kills or CCs the target of the second spell, the second still
+applies because its effects are part of the same atomic tick.
 
-### Tick de intervalo fijo
+### Fixed-interval tick
 
-El acumulador siempre avanza, independientemente de si hay spells en cola:
+The accumulator always advances regardless of whether there are spells in queue:
 
 ```cpp
 _accumulator += diff;
 if (_accumulator < _windowMs)
     return;
-_accumulator %= _windowMs;   // preservar remainder — sin drift acumulado
+_accumulator %= _windowMs;   // preserve remainder — no accumulated drift
 ```
 
-Esto produce un reloj fijo de servidor, no una ventana deslizante que solo corre
-cuando hay spells pendientes.
+This produces a fixed server clock, not a rolling window that only runs when there
+are pending spells.
 
 ---
 
 ## Ghost Charge
 
-Algunas habilidades son **auras de carga única** (spell mods con 1 carga): se consumen
-cuando el jugador lanza un hechizo elegible. Con spell batching, si dos hechizos
-elegibles completan su cast dentro del mismo tick de 400 ms, ambos ven la carga como
-disponible. La carga se consume **una sola vez** al finalizar el tick.
+Some abilities are **single-charge auras** (spell mods with 1 charge): they are
+consumed when the player casts an eligible spell. With spell batching, if two
+eligible spells complete their cast within the same 400 ms tick, both see the charge
+as available. The charge is consumed **exactly once** at the end of the tick.
 
-### Cómo funciona internamente
+### How it works internally
 
-El consumo de carga ocurre en `Player::RemoveSpellMods()`, que es llamada al final
-de `Spell::cast()`. Durante el procesamiento del batch (`_processing == true`), en
-lugar de llamar `DropCharge()` inmediatamente, el módulo lo difiere:
+Charge consumption occurs in `Player::RemoveSpellMods()`, called at the end of
+`Spell::cast()`. During batch processing (`_processing == true`), instead of calling
+`DropCharge()` immediately, the module defers it:
 
 ```
 Spell A cast() → RemoveSpellMods() → IsProcessing() == true → DeferChargeDrop(aura)
-Spell B cast() → RemoveSpellMods() → IsProcessing() == true → DeferChargeDrop(aura) (ya en set, ignorado)
-FlushDeferredChargeDrops() → aura->DropCharge() una sola vez
+Spell B cast() → RemoveSpellMods() → IsProcessing() == true → DeferChargeDrop(aura) (already in set, ignored)
+FlushDeferredChargeDrops() → aura->DropCharge() exactly once
 _processing = false
 ```
 
-### Condición de timing
+### Timing requirement
 
-Ambos hechizos deben completar su cast dentro de la **misma ventana de 400 ms**:
+Both spells must complete their cast within the **same 400 ms window**:
 
 ```
-Ventana de 400 ms
-├── t=0 ms    Spell A (cast-time) completa → entra al cast queue
-├── t=50 ms   Jugador presiona Spell B (instant) → entra al prepare queue
+400 ms window
+├── t=0 ms    Spell A (cast-time) completes → enters cast queue
+├── t=50 ms   Player presses Spell B (instant) → enters prepare queue
 └── t=400 ms  BATCH TICK
-              ├── Phase 2: Spell B dispara → aura disponible → crit → DeferChargeDrop
-              ├── Phase 3: Spell A dispara → aura aún disponible (diferida) → crit
-              └── Flush: aura consumida una sola vez → ambos critaron
+              ├── Phase 2: Spell B fires → aura available → crit → DeferChargeDrop
+              ├── Phase 3: Spell A fires → aura still available (deferred) → crit
+              └── Flush: aura consumed exactly once → both critted
 ```
 
-Si Spell B se presiona mucho antes (más de 400 ms antes de que Spell A complete),
-caen en batches distintos y el ghost charge no aplica — comportamiento idéntico
-a cómo funcionaba en Vanilla 1.12.
+If Spell B is pressed much earlier (more than 400 ms before Spell A completes),
+they fall into different batches and the ghost charge does not apply — identical
+behavior to how Vanilla 1.12 worked.
 
-### Ghost Charges por clase
+### Ghost Charges by class
 
 #### Paladin
-| Aura | Hechizos elegibles | Efecto |
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Divine Favor** | Holy Light, Flash of Light, Holy Shock | Ambos garantizan crítico |
-| **Infusion of Light** | Flash of Light, Holy Light | Ambos reciben reducción de cast time |
+| **Divine Favor** | Holy Light, Flash of Light, Holy Shock | Both spells are guaranteed critical |
+| **Infusion of Light** | Flash of Light, Holy Light | Both receive cast time reduction |
 
-**Escenario clásico — Divine Favor:**
-1. Activar Divine Favor.
-2. Iniciar cast de Holy Light (2.5 s).
-3. Presionar Holy Shock en los **últimos ~400 ms** del cast de Holy Light.
-4. Ambos hechizos critan gracias al ghost charge.
+**Classic scenario — Divine Favor:**
+1. Activate Divine Favor.
+2. Start casting Holy Light (2.5 s).
+3. Press Holy Shock in the **last ~400 ms** of the Holy Light cast.
+4. Both spells crit from the ghost charge.
 
-#### Mago
-| Aura | Hechizos elegibles | Efecto |
+#### Mage
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Presence of Mind** | Cualquier spell con cast time | Ambos se vuelven instantáneos |
-| **Hot Streak** | Pyroblast | Ambos Pyroblast son instantáneos |
-| **Brain Freeze** | Frostfire Bolt, Fireball | Ambos instantáneos y sin coste de maná |
-| **Missile Barrage** | Arcane Missiles | Ambos canales instantáneos y más baratos |
+| **Presence of Mind** | Any spell with cast time | Both become instant |
+| **Hot Streak** | Pyroblast | Both Pyroblasts are instant |
+| **Brain Freeze** | Frostfire Bolt, Fireball | Both are instant and free |
+| **Missile Barrage** | Arcane Missiles | Both channels are instant and cheaper |
 
-#### Druida
-| Aura | Hechizos elegibles | Efecto |
+#### Druid
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Clearcasting** (Omen of Clarity) | Cualquier spell elegible | Ambos sin coste de maná |
-| **Nature's Grace** | Siguiente spell con cast time | Ambos reciben −0.5 s de cast time |
+| **Clearcasting** (Omen of Clarity) | Any eligible spell | Both free (no mana cost) |
+| **Nature's Grace** | Next spell with cast time | Both receive −0.5 s cast time |
 
-#### Chamán
-| Aura | Hechizos elegibles | Efecto |
+#### Shaman
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Elemental Focus** | Próximos 2 spells | Spells en el batch sin coste de maná |
-| **Tidal Waves** | Greater Healing Wave, Healing Wave | Ambos reciben bonificación de cast time |
+| **Elemental Focus** | Next 2 spells | Spells in the batch cost no mana |
+| **Tidal Waves** | Greater Healing Wave, Healing Wave | Both receive cast time bonus |
 
-#### Sacerdote
-| Aura | Hechizos elegibles | Efecto |
+#### Priest
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Surge of Light** | Smite | Ambos Smite instantáneos |
-| **Serendipity** | Greater Heal, Prayer of Healing | Ambos reciben stacks de reducción de cast time |
+| **Surge of Light** | Smite | Both Smites are instant |
+| **Serendipity** | Greater Heal, Prayer of Healing | Both receive cast time reduction stacks |
 
-#### Brujo
-| Aura | Hechizos elegibles | Efecto |
+#### Warlock
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Nightfall** | Shadow Bolt | Ambos Shadow Bolt instantáneos |
-| **Backlash** | Shadow Bolt | Ambos instantáneos tras recibir crítico melee |
-| **Decimation** | Soul Fire | Ambos Soul Fire con cast time reducido |
+| **Nightfall** | Shadow Bolt | Both Shadow Bolts are instant |
+| **Backlash** | Shadow Bolt | Both instant after taking a melee critical |
+| **Decimation** | Soul Fire | Both Soul Fires with reduced cast time |
 
-#### Guerrero
-| Aura | Hechizos elegibles | Efecto |
+#### Warrior
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Bloodsurge** | Slam | Ambos Slam instantáneos |
-| **Sudden Death** | Execute | Execute disponible fuera del 20 % HP en ambos |
-| **Taste for Blood** | Overpower | Ambos Overpower disponibles |
+| **Bloodsurge** | Slam | Both Slams are instant |
+| **Sudden Death** | Execute | Execute available outside 20 % HP for both |
+| **Taste for Blood** | Overpower | Both Overpowers available |
 
-#### Cazador
-| Aura | Hechizos elegibles | Efecto |
+#### Hunter
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Lock and Load** | Explosive Trap, Immolation Trap | Las 2 cargas se preservan para ambos spells del tick |
-| **Cobra Strikes** | Ataques del pet | Ambos ataques garantizan crítico |
+| **Lock and Load** | Explosive Trap, Immolation Trap | Both charges preserved for both spells in the tick |
+| **Cobra Strikes** | Pet attacks | Both attacks are guaranteed critical |
 
 #### Death Knight
-| Aura | Hechizos elegibles | Efecto |
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Rime / Freezing Fog** | Howling Blast | Ambos gratuitos e instantáneos |
-| **Sudden Doom** | Death Coil | Ambos sin coste de runas |
-| **Killing Machine** | Frost Strike, Obliterate | Ambos garantizan crítico |
+| **Rime / Freezing Fog** | Howling Blast | Both free and instant |
+| **Sudden Doom** | Death Coil | Both cost no runes |
+| **Killing Machine** | Frost Strike, Obliterate | Both guaranteed critical |
 
-#### Pícaro
-| Aura | Hechizos elegibles | Efecto |
+#### Rogue
+| Aura | Eligible spells | Effect |
 |---|---|---|
-| **Ruthlessness** | Finishing moves | Ambos generan combo point adicional |
-| **Relentless Strikes** | Finishing moves | Ambos restauran energía |
-| **Initiative** | Openers (Ambush, Garrote…) | Ambos generan combo point extra |
+| **Ruthlessness** | Finishing moves | Both generate an extra combo point |
+| **Relentless Strikes** | Finishing moves | Both restore energy |
+| **Initiative** | Openers (Ambush, Garrote…) | Both generate an extra combo point |
 
 ---
 
-## Interacciones PvP por clase
+## PvP Interactions by class
 
-Las siguientes interacciones ocurren cuando dos jugadores usan habilidades el uno
-contra el otro dentro de la misma ventana de 400 ms. La columna "Con batching"
-describe el resultado que este módulo produce.
+The following interactions occur when two players use abilities against each other
+within the same 400 ms window. The "With batching" column describes the result
+this module produces.
 
-### Guerrero
-| Escenario | Sin batching | Con batching |
+### Warrior
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Charge vs Charge | El primero llega, el otro falla | Ambos stuneados simultáneamente |
-| Intercept vs Intercept | El primero aplica | Ambos aplican el stun |
-| Charge vs daño mortal | El orden decide quién muere primero | Ambos efectos aplican en el mismo tick |
-| Intimidating Shout vs Intimidating Shout | El primero aterra al otro | Ambos sienten el miedo |
+| Charge vs Charge | First one lands, second fails | Both stunned simultaneously |
+| Intercept vs Intercept | First one applies | Both apply the stun |
+| Charge vs lethal damage | Order decides who dies first | Both effects apply in the same tick |
+| Intimidating Shout vs Intimidating Shout | First one fears the other | Both players fear each other |
 
-### Mago
-| Escenario | Sin batching | Con batching |
+### Mage
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Polymorph vs Polymorph | El primero convierte al otro; el segundo falla | Ambos convertidos en oveja simultáneamente |
-| Counterspell vs Counterspell | El primero lockea la escuela del otro | Ambos lockean la escuela del otro |
-| Frostbolt vs Frostbolt | El primero puede matar antes de que llegue el segundo | Ambos daños aplican en el mismo tick |
-| Spellsteal vs Spellsteal | El primero roba el buff | Ambos roban el buff del otro |
+| Polymorph vs Polymorph | First one lands, second fails | Both turned into sheep simultaneously |
+| Counterspell vs Counterspell | First one locks the other's school | Both school-locked simultaneously |
+| Frostbolt vs Frostbolt | First may kill before second lands | Both damage instances apply in the same tick |
+| Spellsteal vs Spellsteal | First one steals the buff | Both steal each other's buff |
 
 ### Paladin
-| Escenario | Sin batching | Con batching |
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Hammer of Justice vs HoJ | El primero stuna al otro | Ambos stuneados simultáneamente |
-| Repentance vs Repentance | El primero CC al otro | Ambos en CC simultáneo |
-| Hammer of Wrath vs HoW | Solo uno ejecuta si el otro está bajo 20 % | Ambos pueden ejecutar si ambos están bajo 20 % |
+| Hammer of Justice vs HoJ | First one stuns the other | Both stunned simultaneously |
+| Repentance vs Repentance | First one CCs the other | Both CCed simultaneously |
+| Hammer of Wrath vs HoW | Only one can execute | Both can execute if both are below 20 % HP |
 
-### Sacerdote
-| Escenario | Sin batching | Con batching |
+### Priest
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Psychic Scream vs Psychic Scream | El primero aterra al otro | Ambos huyen simultáneamente |
-| Silence vs Silence | El primero silencia al otro | Ambos silenciados |
+| Psychic Scream vs Psychic Scream | First one fears the other | Both fear each other simultaneously |
+| Silence vs Silence | First one silences the other | Both silenced simultaneously |
 
-### Chamán
-| Escenario | Sin batching | Con batching |
+### Shaman
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Hex vs Hex | El primero hexea al otro | Ambos hexeados |
-| Frost Shock vs Frost Shock | El primero ralentiza al otro | Ambos ralentizados |
+| Hex vs Hex | First one hexes the other | Both hexed simultaneously |
+| Frost Shock vs Frost Shock | First one slows the other | Both slowed simultaneously |
 
-### Druida
-| Escenario | Sin batching | Con batching |
+### Druid
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Cyclone vs Cyclone | El primero CC al otro | Ambos en Cyclone simultáneo |
-| Entangling Roots vs Entangling Roots | El primero rootea al otro | Ambos rooteados |
+| Cyclone vs Cyclone | First one CCs the other | Both Cycloned simultaneously |
+| Entangling Roots vs Entangling Roots | First one roots the other | Both rooted simultaneously |
 
-### Pícaro
-| Escenario | Sin batching | Con batching |
+### Rogue
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Kidney Shot vs Kidney Shot | El primero stuna al otro | Ambos stuneados |
-| Blind vs Blind | El primero ciega al otro | Ambos cegados |
-| Kick vs Kick (interrupt) | El primero interrumpe al otro | Ambos interrumpidos |
+| Kidney Shot vs Kidney Shot | First one stuns the other | Both stunned simultaneously |
+| Blind vs Blind | First one blinds the other | Both blinded simultaneously |
+| Kick vs Kick | First one interrupts the other | Both interrupted simultaneously |
 
 ### Death Knight
-| Escenario | Sin batching | Con batching |
+| Scenario | Without batching | With batching |
 |---|---|---|
-| Death Grip vs Death Grip | El primero jala al otro | Ambos efectos de desplazamiento aplican |
-| Strangulate vs Strangulate | El primero silencia al otro | Ambos silenciados |
+| Death Grip vs Death Grip | First one pulls the other | Both displacement effects apply |
+| Strangulate vs Strangulate | First one silences the other | Both silenced simultaneously |
 
 ---
 
-## Curación vs daño (heal racing)
+## Healing vs damage (heal racing)
 
-Con spell batching, un heal y un spell de daño que aplican en el mismo tick resuelven
-de forma simultánea. Ambos efectos son validados antes de que ninguno ejecute, por lo
-que el estado del objetivo en el momento de la validación determina si los spells son
-válidos, no el estado tras aplicar el primer spell.
+With spell batching, a heal and a damage spell that apply in the same tick resolve
+simultaneously. Both effects are validated before either executes, so the target's
+state at validation time determines whether spells are valid — not the state after
+the first spell applies.
 
-| Escenario | Resultado |
+| Scenario | Result |
 |---|---|
-| Jugador en 1 HP — daño letal y heal llegan en el mismo tick | Ambos aplican: si el daño supera el HP tras el heal → muere; si el heal supera el daño → sobrevive |
-| Healer y DPS apuntan al mismo objetivo en el mismo tick | Ambos efectos aplican sin que uno invalide al otro |
-| Dos heals sobre el mismo objetivo en el mismo tick | Ambos heals aplican (skipInitialCheck garantiza que el segundo heal no sea rechazado por condición alterada por el primero) |
+| Player at 1 HP — lethal damage and a heal land in the same tick | Both apply: if damage exceeds HP after the heal → dies; if heal exceeds damage → survives |
+| Healer and DPS target the same player in the same tick | Both effects apply without one invalidating the other |
+| Two heals on the same target in the same tick | Both heals apply (skipInitialCheck ensures the second heal is not rejected by state changed by the first) |
 
 ---
 
-## Qué se batchea y qué no
+## What is batched and what is not
 
-| Tipo de spell | ¿Batcheado? | Motivo |
+| Spell type | Batched? | Reason |
 |---|---|---|
-| Spells instantáneos del jugador (no triggered) | ✅ Sí | Opcode handler → prepare queue |
-| Spells con cast time del jugador — inicio del cast | ✅ Sí | Opcode handler → prepare queue |
-| Spells con cast time del jugador — efectos | ✅ Sí | `Spell::update()` → cast queue |
-| Finishing moves, shots, AoE del jugador | ✅ Sí | Casts normales del jugador |
-| Triggered / procs del servidor | ❌ No | No son iniciados por el cliente |
-| Spells pasivos | ❌ No | Auras always-on, irrelevante |
-| Spells canalizados (Mind Flay, Blizzard…) | ❌ No | Sistema de ticks propio |
-| Auto Shot / Wand Shoot | ❌ No | Auto-repeat, ritmo propio |
-| Heroic Strike / Cleave / Maul (on-next-swing) | ❌ No | Atado al timer de autoataque |
-| Spells de vehículo | ❌ No | Habilidades del vehículo, no del jugador |
-| Spells de pet | ❌ No | `HandlePetCastSpellOpcode` separado |
-| Spells de totem | ❌ No | Server-side AI |
-| Spells de NPC | ❌ No | No son input del jugador |
+| Player instant spells (non-triggered) | ✅ Yes | Opcode handler → prepare queue |
+| Player cast-time spells — cast start | ✅ Yes | Opcode handler → prepare queue |
+| Player cast-time spells — effects | ✅ Yes | `Spell::update()` → cast queue |
+| Finishing moves, shots, player AoE | ✅ Yes | Normal player casts |
+| Triggered spells / server procs | ❌ No | Not initiated by the client |
+| Passive spells | ❌ No | Always-on auras, irrelevant |
+| Channeled spells (Mind Flay, Blizzard…) | ❌ No | Own tick system |
+| Auto Shot / Wand Shoot | ❌ No | Auto-repeat, own rhythm |
+| Heroic Strike / Cleave / Maul (on-next-swing) | ❌ No | Tied to melee attack timer |
+| Vehicle spells | ❌ No | Vehicle abilities, not direct player casts |
+| Pet spells | ❌ No | Separate `HandlePetCastSpellOpcode` handler |
+| Totem spells | ❌ No | Server-side AI |
+| NPC spells | ❌ No | Not player input |
 
 ---
 
 ## Core patch
 
-El archivo `core.patch` documenta los cambios necesarios en el core de AzerothCore.
-Toca **5 archivos**:
+The `core.patch` file documents the changes required in the AzerothCore core.
+It touches **5 files**:
 
-| Archivo | Cambio |
+| File | Change |
 |---|---|
-| `Spell.h` | Agrega parámetro `skipInitialCheck` a `prepare()` |
-| `Spell.cpp` | Include, cleanup en destructor, defer `cast()` en prepare() (instant) y update() (cast-time) |
-| `SpellHandler.cpp` | Queue spells en el opcode handler; cancela del queue en `CMSG_CANCEL_CAST` |
-| `Unit.cpp` | Guard en `InterruptSpell()`: no interrumpe spells que ya están en el cast queue (mutual Polymorph) |
-| `Player.cpp` | Guard en `RemoveSpellMods()`: difiere el consumo de cargas durante el batch (ghost charge) |
+| `Spell.h` | Adds `skipInitialCheck` parameter to `prepare()` |
+| `Spell.cpp` | Include, destructor cleanup, defer `cast()` in prepare() (instant) and update() (cast-time) |
+| `SpellHandler.cpp` | Queue spells in opcode handler; cancel from queue on `CMSG_CANCEL_CAST` |
+| `Unit.cpp` | Guard in `InterruptSpell()`: does not interrupt spells already in the cast queue (mutual Polymorph fix) |
+| `Player.cpp` | Guard in `RemoveSpellMods()`: defers charge consumption during batch processing (ghost charge) |
 
 ---
 
-## Instalación
+## Installation
 
-1. Copia esta carpeta a `modules/mod-spell-batching/` en tu árbol de AzerothCore.
+1. Copy this folder to `modules/mod-spell-batching/` in your AzerothCore tree.
 
-2. Aplica el patch del core:
+2. Apply the core patch:
    ```bash
    git apply modules/mod-spell-batching/core.patch
    ```
-   Si los offsets están desactualizados, aplica los hunks manualmente siguiendo
-   los comentarios dentro del archivo `core.patch`.
+   If offsets are stale, apply the hunks manually following the comments inside
+   `core.patch`.
 
-3. Re-ejecuta CMake y compila:
+3. Re-run CMake and build:
    ```bash
    mkdir -p build && cd build
    cmake .. -DCMAKE_BUILD_TYPE=RelWithDebInfo -DMODULES=static
    make -j$(nproc) && make install
    ```
 
-4. Activa el módulo en el config generado (`mod_spell_batching.conf`):
+4. Enable the module in the generated config (`mod_spell_batching.conf`):
    ```ini
    SpellBatch.Enable = 1
    SpellBatch.Window = 400
@@ -366,46 +362,46 @@ Toca **5 archivos**:
 
 ---
 
-## Configuración
+## Configuration
 
-| Clave | Defecto | Descripción |
+| Key | Default | Description |
 |---|---|---|
-| `SpellBatch.Enable` | `0` | Activa el módulo |
-| `SpellBatch.Window` | `400` | Ventana de batch en milisegundos |
-| `SpellBatch.MaxQueuePerPlayer` | `5` | Máx. spells en cola por jugador; los que superan el límite se lanzan de forma normal |
-| `SpellBatch.Dedup` | `1` | Si el mismo spell se encola dos veces, reemplaza la entrada anterior |
-| `SpellBatch.Debug` | `0` | Log detallado por spell (`SpellBatch.Debug = 1` para activar) |
+| `SpellBatch.Enable` | `0` | Enable the module |
+| `SpellBatch.Window` | `400` | Batch window in milliseconds |
+| `SpellBatch.MaxQueuePerPlayer` | `5` | Max queued spells per player; extras fall through to normal cast |
+| `SpellBatch.Dedup` | `1` | If the same spell is queued twice, replace the older entry |
+| `SpellBatch.Debug` | `0` | Verbose per-spell log output (`SpellBatch.Debug = 1` to enable) |
 
-### Recomendaciones de Window
+### Window recommendations
 
-| Uso | Window recomendado |
+| Use case | Recommended window |
 |---|---|
-| Feeling Vanilla 1.12 auténtico | `400` ms |
-| Servidores WotLK con PvP competitivo | `100`–`150` ms |
-| Solo PvE | No importa; `400` ms funciona sin problema |
+| Authentic Vanilla 1.12 feel | `400` ms |
+| WotLK server with competitive PvP | `100`–`150` ms |
+| PvE only | Does not matter; `400` ms works fine |
 
 ---
 
 ## Testing
 
 ### Mutual kill
-1. Dos jugadores en arena, ambos con 1 HP (`.modify hp 1`).
-2. Ambos presionan un spell de daño instantáneo al mismo tiempo.
-3. Con batching: ambos mueren simultáneamente.
+1. Two players in arena, both at 1 HP (`.modify hp 1`).
+2. Both press an instant damage spell at the same time.
+3. With batching: both die simultaneously.
 
 ### Mutual Polymorph
-1. Dos magos en arena.
-2. Ambos completan el cast de Polymorph en el mismo tick de 400 ms.
-3. Con batching: ambos quedan convertidos en oveja.
+1. Two mages in arena.
+2. Both complete their Polymorph cast in the same 400 ms tick.
+3. With batching: both are turned into sheep simultaneously.
 
 ### Ghost charge (Divine Favor)
-1. Activar Divine Favor.
-2. Iniciar cast de Holy Light.
-3. Presionar Holy Shock **en los últimos ~400 ms** del cast.
-4. Ambos hechizos deben critar.
+1. Activate Divine Favor.
+2. Start casting Holy Light.
+3. Press Holy Shock in the **last ~400 ms** of the cast.
+4. Both spells should crit.
 
-### Logs de debug
-Activar `SpellBatch.Debug = 1` y buscar en `Server.log`:
+### Debug logs
+Enable `SpellBatch.Debug = 1` and look in `Server.log`:
 
 ```
 SpellBatch: queued spell=12826 caster=... queueSize=1
@@ -415,24 +411,24 @@ SpellBatch: cast-effect deferred spell=12826
 SpellBatch: batch#N+1 cast-effects fired=2
 ```
 
-`total=2 executed=2` y `cast-effects fired=2` confirman que dos spells resolvieron
-en el mismo tick.
+`total=2 executed=2` and `cast-effects fired=2` confirm that two spells resolved
+in the same tick.
 
 ---
 
-## Garantías de seguridad
+## Safety guarantees
 
-- **Puntero colgante imposible**: `Spell::~Spell()` llama `RemoveFromCastQueue(this)`,
-  por lo que un spell cancelado o interrumpido nunca es llamado desde el cast queue.
-- **Nulled antes de cast()**: cada entrada del cast queue se anula *antes* de llamar
-  `cast()`, de modo que si los efectos de un spell destruyen otro spell del queue, el
-  destructor marca su entrada como null y el iterador lo omite de forma segura.
-- **Sin re-batching**: `ShouldBatchCast()` devuelve `false` mientras `_processing == true`,
-  impidiendo que los spells que disparan dentro del batch vuelvan a ser batcheados.
-- **Cola llena = fallback**: si la cola de un jugador está llena (`MaxQueuePerPlayer`),
-  el spell excedente se lanza de forma normal sin ser descartado silenciosamente.
-- **Expiración**: spells que llevan más de `Window * 2` ms en cola son descartados para
-  evitar que spells obsoletos disparen en condiciones de lag severo.
-- **Ghost charge atómico**: el consumo de cargas de spell mods se difiere hasta que
-  todos los efectos del batch han resuelto, garantizando que el set de auras consumidas
-  sea consistente con el estado al inicio del tick.
+- **No dangling pointers**: `Spell::~Spell()` calls `RemoveFromCastQueue(this)`,
+  so a cancelled or interrupted spell can never be invoked from the cast queue.
+- **Nulled before cast()**: each cast queue entry is nulled *before* calling
+  `cast()`, so if one spell's effects destroy another queued spell, that spell's
+  destructor marks its entry null and the iterator skips it safely.
+- **No re-batching**: `ShouldBatchCast()` returns `false` while `_processing == true`,
+  preventing spells fired inside the batch from being re-batched.
+- **Full queue = fallback**: if a player's queue is full (`MaxQueuePerPlayer`),
+  the excess spell is cast normally rather than silently dropped.
+- **Expiry**: spells that have been in queue for more than `Window * 2` ms are
+  discarded to prevent stale spells from firing under severe lag conditions.
+- **Atomic ghost charge**: spell mod charge consumption is deferred until all
+  effects in the batch have resolved, ensuring the set of consumed auras is
+  consistent with the state at the start of the tick.
