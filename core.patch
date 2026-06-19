@@ -1,0 +1,108 @@
+diff --git a/src/server/game/Spells/Spell.h b/src/server/game/Spells/Spell.h
+--- a/src/server/game/Spells/Spell.h
++++ b/src/server/game/Spells/Spell.h
+@@ prepare() declaration @@
+-    SpellCastResult prepare(SpellCastTargets const* targets, AuraEffect const* triggeredByAura = nullptr);
++    SpellCastResult prepare(SpellCastTargets const* targets, AuraEffect const* triggeredByAura = nullptr, bool skipInitialCheck = false);
+
+diff --git a/src/server/game/Spells/Spell.cpp b/src/server/game/Spells/Spell.cpp
+--- a/src/server/game/Spells/Spell.cpp
++++ b/src/server/game/Spells/Spell.cpp
+@@ After #include "Spell.h" @@
++#include "../../../../modules/mod-spell-batching/src/SpellBatchManager.h"
+
+@@ Spell::~Spell() — add before "unload scripts" @@
++    sSpellBatchMgr->RemoveFromCastQueue(this);
+
+@@ Spell::prepare() — replace CheckCast call @@
+-    SpellCastResult result = CheckCast(true);
++    SpellCastResult result = skipInitialCheck ? SPELL_CAST_OK : CheckCast(true);
+
+@@ Spell::prepare() — instant spell cast() path @@
+     if (!m_casttime && GetCurrentContainer() == CURRENT_GENERIC_SPELL)
+-        cast(true);
++    {
++        if (sSpellBatchMgr->ShouldBatchCast(m_caster, m_spellInfo, _triggeredCastFlags))
++            sSpellBatchMgr->QueueCast(this, true);
++        else
++            cast(true);
++    }
+
+@@ Spell::update() — cast-time spell cast() when timer expires @@
+                 if (m_timer == 0 && !IsNextMeleeSwingSpell() && !IsAutoRepeat())
++                {
+-                    cast(!m_casttime);
++                    if (sSpellBatchMgr->ShouldBatchCast(m_caster, m_spellInfo, _triggeredCastFlags))
++                        sSpellBatchMgr->QueueCast(this, !m_casttime);
++                    else
++                        cast(!m_casttime);
++                }
+
+diff --git a/src/server/game/Handlers/SpellHandler.cpp b/src/server/game/Handlers/SpellHandler.cpp
+--- a/src/server/game/Handlers/SpellHandler.cpp
++++ b/src/server/game/Handlers/SpellHandler.cpp
+@@ includes @@
++#include "GameTime.h"
++#include "../../../../modules/mod-spell-batching/src/SpellBatchManager.h"
+
+@@ HandleCastSpellOpcode — before spell->prepare(&targets) @@
+     spell->m_cast_count = castCount;
++    if (sSpellBatchMgr->ShouldBatch(mover, spellInfo, triggerFlag))
++    {
++        QueuedSpell queued;
++        queued.casterGuid   = _player->GetGUID();
++        queued.moverGuid    = mover->GetGUID();
++        queued.spellId      = spellInfo->Id;
++        queued.castCount    = castCount;
++        queued.triggerFlags = triggerFlag;
++        queued.targets      = targets;
++        queued.queuedAtMs   = GameTime::GetGameTimeMS().count();
++
++        if (sSpellBatchMgr->QueueSpell(queued))
++        {
++            delete spell;
++            return;
++        }
++    }
+     spell->prepare(&targets);
+
+@@ HandleCancelCastOpcode — after _player->SpellQueue.clear() @@
++    sSpellBatchMgr->CancelQueuedSpell(_player->GetGUID(), spellId);
+
+diff --git a/src/server/game/Entities/Unit/Unit.cpp b/src/server/game/Entities/Unit/Unit.cpp
+--- a/src/server/game/Entities/Unit/Unit.cpp
++++ b/src/server/game/Entities/Unit/Unit.cpp
+@@ After #include "Spell.h" @@
++#include "../../../../modules/mod-spell-batching/src/SpellBatchManager.h"
+
+@@ Unit::InterruptSpell() — after IsInterruptable() check @@
+         if (!spell->IsInterruptable())
+             return;
++
++        // Spell batching: if this spell has already completed its cast time and
++        // is waiting in the batch cast queue, do not cancel it. Its effects will
++        // fire at the next batch tick regardless of CC applied in the same tick
++        // (e.g. mutual Polymorph — both mages finish casting in the same tick).
++        if (sSpellBatchMgr->IsInCastQueue(spell))
++            return;
+
+diff --git a/src/server/game/Entities/Player/Player.cpp b/src/server/game/Entities/Player/Player.cpp
+--- a/src/server/game/Entities/Player/Player.cpp
++++ b/src/server/game/Entities/Player/Player.cpp
+@@ After #include "SpellAuras.h" @@
++#include "../../../../modules/mod-spell-batching/src/SpellBatchManager.h"
+
+@@ Player::RemoveSpellMods() — before DropCharge call @@
+-            if (mod->ownerAura->DropCharge(AURA_REMOVE_BY_EXPIRE))
+-                itr = m_spellMods[i].begin();
++            // Spell batching: defer charge removal so all spells in the same
++            // batch tick benefit from single-charge auras before they are
++            // consumed (Vanilla "ghost charge": Divine Favor, Hot Streak, etc.).
++            if (sSpellBatchMgr->IsProcessing())
++            {
++                sSpellBatchMgr->DeferChargeDrop(mod->ownerAura);
++                continue;
++            }
++
++            if (mod->ownerAura->DropCharge(AURA_REMOVE_BY_EXPIRE))
++                itr = m_spellMods[i].begin();

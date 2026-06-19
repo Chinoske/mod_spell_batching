@@ -1,0 +1,31 @@
+#
+# mod-spell-batching
+#
+
+# Enable spell batching for explicit non-triggered player casts.
+# Passive, channeled, auto-repeat, and triggered spells always use the normal path.
+# Default: 0
+SpellBatch.Enable = 0
+
+# Batch window in milliseconds.
+# All spells received within this window are validated together and then executed together,
+# matching the ~400ms server-tick behavior of Vanilla WoW 1.12.
+# Default: 400
+SpellBatch.Window = 400
+
+# Per-player queue capacity.
+# If a player exceeds this limit within one window, the extra spells fall through to the
+# normal (unbatched) cast path rather than being silently dropped.
+# Default: 5
+SpellBatch.MaxQueuePerPlayer = 5
+
+# Deduplicate queued spells per player.
+# When enabled: if the player queues the same spell twice before the batch fires,
+# the older entry is replaced by the newer one (prevents double-casts from key spam).
+# Default: 1
+SpellBatch.Dedup = 1
+
+# Log every batch event (queue, dedup, drop, expire, execute).
+# High volume — only enable for debugging.
+# Default: 0
+SpellBatch.Debug = 0
